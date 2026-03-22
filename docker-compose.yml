@@ -1,0 +1,147 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+networks:
+  edge:
+    driver: bridge
+
+services:
+  registry:
+    image: registry:3.0.0
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - ./data/registry:/var/lib/registry
+    environment:
+      OTEL_TRACES_EXPORTER: none
+      REGISTRY_LOG_LEVEL: info
+      REGISTRY_LOG_FIELDS_ENVIRONMENT: production
+      REGISTRY_LOG_ACCESSLOG_DISABLED: "true"
+      REGISTRY_HTTP_SECRET: ${REGISTRY_HTTP_SECRET:?required}
+      REGISTRY_HTTP_HOST: https://${REGISTRY_SUBDOMAIN}.${ROOT_DOMAIN}
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_STORAGE_CACHE_BLOBDESCRIPTOR: inmemory
+      REGISTRY_NOTIFICATIONS_ENDPOINTS: >
+        [{
+          "name": "deploy",
+          "url": "http://webhook:9000/hooks/deploy",
+          "headers": {"X-Registry-Secret": ["${WEBHOOK_SECRET}"]},
+          "timeout": "5s",
+          "threshold": 5,
+          "backoff": "10s"
+        },
+        {
+          "name": "notify",
+          "url": "http://webhook:9000/hooks/registry-event",
+          "headers": {"X-Registry-Secret": ["${WEBHOOK_SECRET}"]},
+          "timeout": "5s",
+          "threshold": 5,
+          "backoff": "10s"
+        }]
+    networks:
+      - edge
+      - databases
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - dev.dozzle.group=ci
+      - dev.dozzle.name=registry
+
+  registry-ui:
+    image: joxit/docker-registry-ui:2.5.7
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      REGISTRY_TITLE: SomosPollo Registry
+      REGISTRY_URL: https://${REGISTRY_SUBDOMAIN}.${ROOT_DOMAIN}
+      CATALOG_ELEMENTS_LIMIT: 150
+      REGISTRY_SECURED: true
+      SINGLE_REGISTRY: true
+      DELETE_IMAGES: true
+      SHOW_CONTENT_DIGEST: true
+      SHOW_CATALOG_NB_TAGS: true
+      CATALOG_MIN_BRANCHES: 1
+      CATALOG_MAX_BRANCHES: 1
+      TAGLIST_PAGE_SIZE: 100
+    networks:
+      - edge
+      - databases
+    security_opt:
+      - no-new-privileges:true
+
+  scheduler:
+    image: mcuadros/ofelia:0.3.21
+    command: daemon --docker
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - gc
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  gc:
+    image: docker:28-cli
+    entrypoint: ["/scripts/entrypoint.sh"]
+    restart: unless-stopped
+    logging: *logging
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./src/gc/entrypoint.sh:/scripts/entrypoint.sh:ro
+      - ./src/gc/prune.sh:/scripts/prune.sh:ro
+      - ./src/gc/registry-clean.sh:/scripts/registry-clean.sh:ro
+    environment:
+      REGISTRY_URL: http://registry:5000
+      REGISTRY_KEEP_TAGS: ${REGISTRY_KEEP_TAGS:-4}
+    networks:
+      - edge
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - ofelia.enabled=true
+      - ofelia.job-exec.prune.schedule=@every 24h
+      - ofelia.job-exec.prune.command=/scripts/prune.sh
+      - ofelia.job-exec.registry-clean.schedule=@every 24h
+      - ofelia.job-exec.registry-clean.command=/scripts/registry-clean.sh
+
+  webhook:
+    image: oven/bun:1.1.7-alpine
+    restart: unless-stopped
+    logging: *logging
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    volumes:
+      - ./src/webhook:/app:ro
+      - /var/lib/ci-dispatcher:/var/lib/ci-dispatcher
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?required}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:?required}
+      WEBHOOK_SHA: ${WEBHOOK_SHA:-unset}
+      INFRA_EVENTS_WEBHOOK_URL: ${INFRA_EVENTS_WEBHOOK_URL:-}
+      REGISTRY_UI_HOST: ${REGISTRY_UI_SUBDOMAIN}.${ROOT_DOMAIN}
+    command: ["bun", "run", "/app/index.ts"]
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 0.5
+    labels:
+      - dev.dozzle.group=ci
+      - dev.dozzle.name=webhook
+    profiles: ["ci"]
